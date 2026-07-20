@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>parqlens — Parquet inspector (Phase 0 spike)</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem; color: #222; }
+  #drop { border: 2px dashed #888; border-radius: 8px; padding: 2rem; text-align: center; margin-bottom: 1rem; }
+  #drop.over { border-color: #2563eb; background: #eff6ff; }
+  input[type=text] { width: 28rem; padding: .4rem; }
+  button { padding: .4rem .8rem; }
+  table { border-collapse: collapse; margin-top: 1rem; font-size: .85rem; }
+  th, td { border: 1px solid #ccc; padding: .3rem .6rem; text-align: left; }
+  th { background: #f3f4f6; }
+  h2 { margin-top: 2rem; }
+  #err { color: #b91c1c; white-space: pre-wrap; }
+  .hint { color: #666; font-size: .85rem; }
+</style>
+</head>
+<body>
+<h1>parqlens</h1>
+<p class="hint">Phase 0 spike — no data leaves your browser. Drop a local Parquet file, or point at an HTTPS Parquet URL. Only the file footer is read.</p>
+
+<div id="drop">Drag &amp; drop a .parquet file here</div>
+
+<div>
+  <input id="url" type="text" placeholder="https://.../file.parquet">
+  <button id="loadUrl">Load URL</button>
+</div>
+<div id="recent"></div>
+
+<pre id="err"></pre>
+<div id="results"></div>
+
+<script type="module">
+import * as duckdb from "https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.32.0/+esm";
+import { isPresigned, escapeHtml } from "./security.mjs";
+
+// AIDEV-NOTE: engine seam — all DuckDB access goes through this object only.
+const Engine = (() => {
+  let db = null;
+  let conn = null;
+  let source = null; // { kind: 'file', name } | { kind: 'url', url }
+
+  async function init() {
+    const bundles = duckdb.getJsDelivrBundles();
+    const bundle = await duckdb.selectBundle(bundles);
+    const workerUrl = URL.createObjectURL(
+      new Blob([`importScripts("${bundle.mainWorker}");`], { type: "text/javascript" })
+    );
+    const worker = new Worker(workerUrl);
+    const logger = new duckdb.ConsoleLogger(duckdb.LogLevel.WARNING);
+    db = new duckdb.AsyncDuckDB(logger, worker);
+    await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
+    URL.revokeObjectURL(workerUrl);
+    conn = await db.connect();
+  }
+
+  async function registerFile(file) {
+    const name = file.name;
+    await db.registerFileHandle(name, file, duckdb.DuckDBDataProtocol.BROWSER_FILEREADER, true);
+    source = { kind: "file", name };
+  }
+
+  function attachUrl(url) {
+    if (!/^https:\/\//i.test(url)) throw new Error("URL must be https://");
+    source = { kind: "url", url };
+  }
+
+  function target() {
+    if (!source) throw new Error("no file or url loaded");
+    return source.kind === "file" ? source.name : source.url;
+  }
+
+  async function meta(sqlTemplate) {
+    // sqlTemplate contains a single %s placeholder for the quoted source path
+    const t = target().replace(/'/g, "''");
+    const sql = sqlTemplate.replace("%s", `'${t}'`);
+    const result = await conn.query(sql);
+    return result.toArray().map((row) => row.toJSON());
+  }
+
+  return { init, registerFile, attachUrl, meta };
+})();
+
+function renderTable(title, rows) {
+  const container = document.getElementById("results");
+  const heading = document.createElement("h2");
+  heading.textContent = title; // textContent, not innerHTML — file-derived title is attacker-controllable
+  container.appendChild(heading);
+
+  if (!rows.length) {
+    const p = document.createElement("p");
+    p.textContent = "(no rows)";
+    container.appendChild(p);
+    return;
+  }
+
+  const cols = Object.keys(rows[0]);
+  let html = "<table><thead><tr>";
+  for (const c of cols) html += `<th>${escapeHtml(c)}</th>`;
+  html += "</tr></thead><tbody>";
+  for (const row of rows) {
+    html += "<tr>";
+    for (const c of cols) html += `<td>${escapeHtml(row[c])}</td>`;
+    html += "</tr>";
+  }
+  html += "</tbody></table>";
+  const div = document.createElement("div");
+  div.innerHTML = html; // safe: every cell value passed through escapeHtml above
+  container.appendChild(div);
+}
+
+async function inspect(labelForTitle) {
+  const errEl = document.getElementById("err");
+  const resultsEl = document.getElementById("results");
+  errEl.textContent = "";
+  resultsEl.innerHTML = "";
+  try {
+    const metadata = await Engine.meta("SELECT * FROM parquet_metadata(%s)");
+    const schema = await Engine.meta("SELECT * FROM parquet_schema(%s)");
+    renderTable(`Schema — ${escapeHtml(labelForTitle)}`, schema);
+    renderTable(`Metadata — ${escapeHtml(labelForTitle)}`, metadata);
+  } catch (e) {
+    errEl.textContent = String(e && e.message ? e.message : e);
+  }
+}
+
+// AIDEV-NOTE: security — presigned S3 URLs are credentials (SigV4 auth in query
+// string). isPresigned (from security.mjs) excludes them before persisting.
+const RECENT_KEY = "pl.recent";
+
+function loadRecent() {
+  try {
+    return JSON.parse(localStorage.getItem(RECENT_KEY) || "[]");
+  } catch {
+    return [];
+  }
+}
+
+function renderRecent() {
+  const el = document.getElementById("recent");
+  el.innerHTML = "";
+  for (const url of loadRecent()) {
+    const a = document.createElement("a");
+    a.href = "#";
+    a.textContent = url; // textContent — url is user/file-derived, never innerHTML
+    a.style.display = "block";
+    a.addEventListener("click", (e) => {
+      e.preventDefault();
+      document.getElementById("url").value = url;
+      document.getElementById("loadUrl").click();
+    });
+    el.appendChild(a);
+  }
+}
+
+function saveRecent(url) {
+  if (isPresigned(url)) return; // never persist presigned/credentialed URLs
+  const list = loadRecent().filter((u) => u !== url);
+  list.unshift(url);
+  localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, 10)));
+  renderRecent();
+}
+
+const dropEl = document.getElementById("drop");
+dropEl.addEventListener("dragover", (e) => { e.preventDefault(); dropEl.classList.add("over"); });
+dropEl.addEventListener("dragleave", () => dropEl.classList.remove("over"));
+dropEl.addEventListener("drop", async (e) => {
+  e.preventDefault();
+  dropEl.classList.remove("over");
+  const file = e.dataTransfer.files[0];
+  if (!file) return;
+  await Engine.registerFile(file);
+  await inspect(file.name);
+});
+
+document.getElementById("loadUrl").addEventListener("click", async () => {
+  const url = document.getElementById("url").value.trim();
+  if (!url) return;
+  try {
+    Engine.attachUrl(url);
+  } catch (e) {
+    document.getElementById("err").textContent = String(e.message || e);
+    return;
+  }
+  saveRecent(url);
+  await inspect(url);
+});
+
+renderRecent();
+
+Engine.init().catch((e) => {
+  document.getElementById("err").textContent = "DuckDB-Wasm init failed: " + (e.message || e);
+});
+</script>
+</body>
+</html>
